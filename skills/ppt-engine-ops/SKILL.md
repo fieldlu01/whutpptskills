@@ -39,7 +39,7 @@ description: 用命令行引擎批量生成、导出、校验演示文稿（PPTX
 # 启动或重启引擎
 powershell -File scripts/start-engine.ps1
 
-# 先确认检查工具本身没坏（23 项自测）
+# 先确认检查工具本身没坏（25 项自测）
 python scripts/pptkit.py selftest
 ```
 
@@ -88,6 +88,8 @@ python scripts/pptkit.py audit .\deck.pptx `
 ```
 
 直接读 PPTX 的 zip，不经过 PowerPoint。检查项见 `python scripts/pptkit.py audit --help` 与 `references/failure-modes.md` 的「审计层」一节。退出码 `0/1/2`，`--json` 可进 CI。
+
+除结构项外，`audit` 还查学术风底线：图表/表格没有编号图注会报 `W209`（图注编号重复、跳号、未按页递增也一并报）。这是 `ppt-production` 里「默认学术风」的可执行部分。
 
 ### 预览拼版
 

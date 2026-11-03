@@ -1435,6 +1435,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
     body_sizes: list[tuple[str, float]] = []
     content_slides: list[str] = []
     contrast_hits: dict[tuple[str, str, str], dict] = {}
+    captions: list[tuple[str, int, str]] = []
+    table_count = 0
 
     for idx, sname in enumerate(slides, start=1):
         tag = f"P{idx:02d}"
@@ -1447,6 +1449,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         shapes = build_shapes(root)
         slide_bg = slide_background(root)
+        table_count += raw.count("<a:tbl>")
         cover_like = is_cover_like(shapes, canvas_w, canvas_h)
         if not cover_like:
             content_slides.append(tag)
@@ -1492,6 +1495,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
             txt = shp.text
             text_all[tag] = (text_all.get(tag, "") + " " + txt).strip()
+
+            # 图注 / 表注：中文规范是「图下、表上」，编号连续
+            mcap = re.match(r"^(图|表)\s*(\d{1,2})(?![\d\-–—.])", txt.strip())
+            if mcap:
+                captions.append((mcap.group(1), int(mcap.group(2)), tag))
 
             # 占位文字
             if PLACEHOLDER_PAT.search(txt):
@@ -1693,6 +1701,31 @@ def cmd_audit(args: argparse.Namespace) -> int:
         report.warn("W205", "全篇",
                     f"含动画页 {len(anim_slides)}，少于预期的 {args.min_anim}",
                     "确认动画是否被后续写入覆盖")
+
+    # ---- 学术风：图表/表格必须有编号图注（图下、表上），编号连续
+    #      只按「一个形状的文字以 图N / 表N 开头」认定图注，
+    #      正文里的「如图 3 所示」不算，避免误报。
+    if charts or table_count:
+        assets = f"{len(charts)} 张图表、{table_count} 张表格"
+        if not captions:
+            report.warn("W209", "全篇", f"{assets}，全篇没有编号图注（图 1 / 表 1）",
+                        "学术风硬要求：图下、表上标编号与数据来源；答辩会按图号提问")
+        for kind in ("图", "表"):
+            seq = [(n, tag) for k, n, tag in captions if k == kind]
+            if len(seq) < 2:
+                continue
+            nums = [n for n, _ in seq]
+            if len(set(nums)) != len(nums):
+                dup = sorted({n for n in nums if nums.count(n) > 1})
+                report.warn("W209", "全篇", f"{kind}注编号重复：{dup}",
+                            "图注编号必须唯一，否则正文引用对不上")
+            missing = [n for n in range(1, max(nums) + 1) if n not in nums]
+            if missing:
+                report.warn("W209", "全篇", f"{kind}注编号跳号：缺 {missing}",
+                            "补上缺失的图注，或全篇重编号")
+            if nums != sorted(nums):
+                report.warn("W209", "全篇", f"{kind}注编号未按页递增：{nums}",
+                            "按页序重排图注编号")
 
     total = sum(len(deck.read(n)) for n in media)
     report.stats["含动画页"] = (f"{len(anim_slides)}（总点击 {clicks_total} 次，"
@@ -1990,6 +2023,53 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         rules2 = {i["rule"] for i in data["issues"]}
         expect("无填充文本框溢出不算缺陷（不误报）", "E104" not in rules2,
                f"rules={sorted(rules2)}")
+
+        # 5) 学术风：有图表/表格但没有编号图注 → 报；图注连续 → 不报
+        cap_deck = tmpd / "nocap.pptx"
+        p3 = Presentation()
+        p3.slide_width = Emu(12192000)
+        p3.slide_height = Emu(6858000)
+        s3 = p3.slides.add_slide(p3.slide_layouts[6])
+        s3.shapes.add_table(3, 3, Emu(9525 * 100), Emu(9525 * 200),
+                            Emu(9525 * 500), Emu(9525 * 150))
+        p3.save(cap_deck)
+        ns3 = argparse.Namespace(
+            pptx=str(cap_deck), expect_slides=None, expect_video=None, naming=None,
+            max_clicks=3, min_anim=0, min_charts=0, overflow_tolerance=12,
+            max_overflow_report=10, check_fonts=False, check_contrast=False,
+            palette=None, json=True, verbose=True,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_audit(ns3)
+        d3 = json.loads(buf.getvalue())
+        expect("抓到缺编号图注", any(i["rule"] == "W209" for i in d3["issues"]),
+               f"rules={sorted({i['rule'] for i in d3['issues']})}")
+
+        ok_deck = tmpd / "withcap.pptx"
+        p4 = Presentation()
+        p4.slide_width = Emu(12192000)
+        p4.slide_height = Emu(6858000)
+        s4 = p4.slides.add_slide(p4.slide_layouts[6])
+        s4.shapes.add_table(3, 3, Emu(9525 * 100), Emu(9525 * 200),
+                            Emu(9525 * 500), Emu(9525 * 150))
+        for i, cap in enumerate(("图 1 路径长度收敛曲线", "图 2 参数敏感性"), start=1):
+            tb = s4.shapes.add_textbox(Emu(9525 * 100), Emu(9525 * (60 * i)),
+                                       Emu(9525 * 400), Emu(9525 * 24))
+            tb.text_frame.text = cap
+        p4.save(ok_deck)
+        ns4 = argparse.Namespace(
+            pptx=str(ok_deck), expect_slides=None, expect_video=None, naming=None,
+            max_clicks=3, min_anim=0, min_charts=0, overflow_tolerance=12,
+            max_overflow_report=10, check_fonts=False, check_contrast=False,
+            palette=None, json=True, verbose=True,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_audit(ns4)
+        d4 = json.loads(buf.getvalue())
+        expect("图注连续时不误报", not any(i["rule"] == "W209" for i in d4["issues"]),
+               f"issues={[i['message'] for i in d4['issues'] if i['rule'] == 'W209']}")
 
     # 回归保护：卡片左侧的装饰竖条（custGeom）bbox 和卡片一样大，
     # 但它只覆盖 5px。若按 bbox 判底色，就会把卡片正文判成「深蓝压深蓝」。
