@@ -1,0 +1,15 @@
+# 临时与预览产物
+tmp/
+preview/
+*.tmp
+failed.txt
+
+# Office 锁文件与备份
+~$*.pptx
+~$*.docx
+*.pptx.bak
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
