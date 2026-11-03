@@ -98,9 +98,25 @@ description: 制作、扩写或改版任何演示文稿（PPT/PPTX）时使用�
 
 ## 六、交付前必查
 
+### 三道关，缺一不可
+
+| 关 | 工具 | 通过标准 |
+| --- | --- | --- |
+| 源码 | `pptkit.py check` | 无 ERROR |
+| 成品 | `pptkit.py audit` | 无 ERROR；WARN 逐条判断过 |
+| 视觉 | `pptkit.py sheet` + 逐页看图 | 无溢出/撞版/错位/错数据 |
+
+```powershell
+python pptkit.py check  .\slides\                 # 渲染前：语法/字号/出界/分组/占位文字
+python pptkit.py audit  .\deck.pptx --expect-slides 15 --expect-video 1 --min-anim 5
+python pptkit.py sheet  .\preview\ --guides       # 拼版，看跨页节奏
+```
+
+`ERROR` 必须清零再交付。`WARN` 要先判断是不是「设计有意的弱化色」——工具会把这类降为 `INFO`，剩下还标 `WARN` 的通常是真想改的。
+
 ### 多媒体齐备度（缺哪类补哪类）
 
-- [ ] 动画（单页 ≤3 个，正文列表不逐条动）
+- [ ] 动画（单页 ≤3 次点击，正文列表不逐条动）
 - [ ] 视频（进页自动播放 + 循环）
 - [ ] 图表 ≥2 种类型（趋势 + 对比/占比）
 - [ ] 公式（关键模型必须给数学表达）
@@ -121,7 +137,7 @@ description: 制作、扩写或改版任何演示文稿（PPT/PPTX）时使用�
 
 ## 七、逐页目检（不可跳过）
 
-命令行校验只能证明"结构对"，"看起来对"必须用眼睛。
+命令行校验只能证明"结构对"，"看起来对"必须用眼睛。先用 `pptkit.py sheet` 一张图看完整套节奏，再逐页看原图。
 
 固定扫描顺序，一页 20 秒：
 
