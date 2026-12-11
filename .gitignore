@@ -13,3 +13,10 @@ failed.txt
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Python 缓存和本地配置
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example

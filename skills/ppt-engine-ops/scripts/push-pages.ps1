@@ -1,146 +1,109 @@
 ﻿<#
 .SYNOPSIS
-    批量校验并提交幻灯片源文件到演示文稿。
-
-.DESCRIPTION
-    按 NN.slide 编号顺序处理指定目录下的源文件，每页先校验（lint）再提交（upsert）。
-    单页失败自动重试；连续失败会停止整批，避免把脏数据写进去。
-
-    三种失败模式都覆盖：
-      - 引擎退出       → 请求层网络错误，脚本会尝试重启引擎后重试
-      - 校验不通过     → 带行号的诊断输出，该页跳过并记录
-      - 提交静默失败   → 重试后仍无成功标记，记录到失败清单
-
-.PARAMETER Dir
-    源文件目录，文件名为 01.slide、02.slide …
-
-.PARAMETER Pptx
-    目标演示文稿路径。不传则只校验不提交。
-
-.PARAMETER Pages
-    只处理指定页，逗号分隔，如 "03,07,12"。留空处理全部。
-
-.PARAMETER BatchSize
-    每批页数，默认 4。批越大越容易让引擎中途退出。
-
-.PARAMETER Retry
-    单页失败重试次数，默认 3。
-
-.PARAMETER Cli
-    CLI 入口路径。留空则用 PATH 里的 slidep。
+    按页码校验或更新 .slide 文件，失败页写入 failed.txt。
 
 .EXAMPLE
-    .\push-pages.ps1 -Dir .\slides -Pptx .\deck.pptx
+    .\push-pages.ps1 -Dir .\slides
 
 .EXAMPLE
-    .\push-pages.ps1 -Dir .\slides -Pptx .\deck.pptx -Pages "03,07" -BatchSize 2
+    .\push-pages.ps1 -Dir .\slides -Pptx .\deck.pptx -Pages '03,07'
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Dir,
     [string]$Pptx,
     [string]$Pages,
-    [int]$BatchSize = 4,
-    [int]$Retry = 3,
+    [ValidateRange(1, 1000)][int]$BatchSize = 4,
+    [ValidateRange(1, 20)][int]$Retry = 3,
     [string]$Cli = 'slidep',
-    [int]$Port = 39099
+    [ValidateRange(1, 65535)][int]$Port = 39099
 )
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+$command = Get-Command $Cli -CommandType Application,ExternalScript
+$source = Get-Item -LiteralPath $Dir
+if (-not $source.PSIsContainer) { throw '-Dir 必须是目录。' }
+if ($Pptx) { $Pptx = (Get-Item -LiteralPath $Pptx).FullName }
 
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
-$dirFull = (Resolve-Path $Dir).Path
-
-if ($Pptx) {
-    $Pptx = [System.IO.Path]::GetFullPath($Pptx)
-}
-
-# 收集待处理页
 if ($Pages) {
-    $names = $Pages -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    $names = @($Pages -split ',' | ForEach-Object { $_.Trim() })
 } else {
-    $names = Get-ChildItem $dirFull -Filter '*.slide' |
-        Sort-Object Name |
-        ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) }
+    $names = @(Get-ChildItem -LiteralPath $source.FullName -Filter '*.slide' -File |
+        Select-Object -ExpandProperty BaseName)
+}
+if ($names.Count -eq 0) { throw '没有找到 .slide 文件。' }
+
+$indices = @{}
+foreach ($name in $names) {
+    $number = 0
+    if ($name -notmatch '^[0-9]+$' -or -not [int]::TryParse($name, [ref]$number) -or $number -lt 1) {
+        throw "页名必须是正整数：$name"
+    }
+    if ($indices.ContainsKey($number)) { throw "页编号重复：$number" }
+    $indices[$number] = $name
 }
 
-$failed = New-Object System.Collections.Generic.List[string]
-$ok = 0
-$count = 0
+function Invoke-SlideCli {
+    param([string[]]$Arguments)
+    # Windows PowerShell 会把原生命令的 stderr 包装成 ErrorRecord。
+    $ErrorActionPreference = 'Continue'
+    $output = & $command.Source @Arguments 2>&1 | Out-String
+    $exitCode = $LASTEXITCODE
+    [pscustomobject]@{
+        Output = $output.Trim()
+        Ok = $exitCode -eq 0 -and $output -match '"ok"\s*:\s*true'
+        TransportError = $output -match 'fetch failed|HttpTransportError|ECONNREFUSED'
+    }
+}
 
-foreach ($name in $names) {
-    $count++
-    $file = Join-Path $dirFull "$name.slide"
-    if (-not (Test-Path $file)) {
-        Write-Host "MISSING $name"
+$failed = New-Object 'System.Collections.Generic.List[string]'
+$seen = 0
+foreach ($number in ($indices.Keys | Sort-Object)) {
+    if ($seen -gt 0 -and $seen % $BatchSize -eq 0) { Start-Sleep -Seconds 2 }
+    $seen++
+    $name = $indices[$number]
+    $file = Join-Path $source.FullName "$name.slide"
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         $failed.Add("$name : file-not-found")
         continue
     }
 
-    # 页码 = 文件名数字 - 1
-    $idx = [int]$name - 1
-    $lintOk = $false
-    $pushOk = $false
-
+    $status = 'lint'
     for ($attempt = 1; $attempt -le $Retry; $attempt++) {
-        if (-not $Pptx) {
-            # 只校验模式
-            $out = & $Cli lint $file 2>&1 | Out-String
-            if ($out -match '"ok"\s*:\s*true') { $lintOk = $true; $pushOk = $true; break }
-            Write-Host "LINT_FAIL $name (attempt $attempt)"
-            Write-Host ($out.Trim())
-            break
+        $status = 'lint'
+        if ($Pptx) {
+            $target = @($Pptx, '--dsl-file', $file, '--page-index', ($number - 1).ToString())
+        } else {
+            $target = @($file)
         }
 
-        $args = @('lint', $Pptx, '--dsl-file', $file, '--page-index', $idx)
-        $out = & $Cli @args 2>&1 | Out-String
-
-        if ($out -notmatch '"ok"\s*:\s*true') {
-            Write-Host "LINT_FAIL $name (attempt $attempt)"
-            Write-Host ($out.Trim())
-            # 校验错误重试没有意义，直接记失败
-            $failed.Add("$name : lint")
-            break
+        $result = Invoke-SlideCli (@('lint') + $target)
+        if ($result.Ok -and $Pptx) {
+            $status = 'upsert'
+            $result = Invoke-SlideCli (@('upsert-dsl') + $target + @('--timeout', '180000'))
         }
-        $lintOk = $true
+        if ($result.Ok) { $status = 'ok'; break }
 
-        $args = @('upsert-dsl', $Pptx, '--dsl-file', $file, '--page-index', $idx, '--timeout', '180000')
-        $out = & $Cli @args 2>&1 | Out-String
-
-        if ($out -match '"ok"\s*:\s*true') {
-            $pushOk = $true
-            break
-        }
-
-        if ($out -match 'fetch failed|HttpTransportError|ECONNREFUSED') {
-            Write-Host "ENGINE_DOWN during $name — restarting"
-            $starter = Join-Path $PSScriptRoot 'start-engine.ps1'
-            if (Test-Path $starter) { & $starter -Port $Port | Out-Null }
+        Write-Host "$status failed for $name (attempt $attempt)"
+        Write-Host $result.Output
+        if ($attempt -eq $Retry -or ($status -eq 'lint' -and -not $result.TransportError)) { break }
+        if ($result.TransportError) {
+            try { & (Join-Path $PSScriptRoot 'start-engine.ps1') -Port $Port }
+            catch { Write-Warning $_.Exception.Message; break }
             Start-Sleep -Seconds 2
         } else {
-            Write-Host "UPSERT_FAIL $name (attempt $attempt)"
-            Write-Host ($out.Trim())
             Start-Sleep -Milliseconds 700
         }
     }
 
-    if ($lintOk -and $pushOk) {
-        Write-Host "OK $name"
-        $ok++
-    } elseif ($lintOk -and -not $pushOk) {
-        $failed.Add("$name : upsert")
-    }
-
-    # 批间留白，减少引擎压力
-    if ($count % $BatchSize -eq 0) { Start-Sleep -Seconds 2 }
+    if ($status -eq 'ok') { Write-Host "OK $name" }
+    else { $failed.Add("$name : $status") }
 }
 
-Write-Host ""
-Write-Host "SUMMARY ok=$ok failed=$($failed.Count) total=$count"
+Write-Host "SUMMARY ok=$($seen - $failed.Count) failed=$($failed.Count) total=$seen"
 if ($failed.Count -gt 0) {
-    $log = Join-Path $dirFull 'failed.txt'
-    $failed -join "`n" | Set-Content -Path $log -Encoding UTF8
+    $log = Join-Path $source.FullName 'failed.txt'
+    Set-Content -LiteralPath $log -Value $failed -Encoding UTF8
     Write-Host "失败清单：$log"
-    $failed | ForEach-Object { Write-Host "  $_" }
     exit 1
 }
 exit 0

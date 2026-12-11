@@ -1,72 +1,58 @@
 ﻿<#
 .SYNOPSIS
-    把演示文稿每一页导出为 PNG，供逐页目检。
+    用 Windows PowerPoint 将当前 PPTX 导出为逐页 PNG。
 
-.DESCRIPTION
-    用 PowerPoint COM 导出整页位图。导出前会先关掉渲染引擎进程，否则文件被占用
-    会导出成旧内容或直接失败。这一步是「看得见的问题」的唯一可靠来源——
-    命令行校验器只检查结构，检查不了「文字压到卡片外」这种视觉问题。
-
-.PARAMETER Pptx
-    演示文稿路径。
-
-.PARAMETER Out
-    输出目录，会自动创建并清空旧的 p*.png。
-
-.PARAMETER Width
-    导出宽度，默认 1280；高度按 16:9 推算。
-
-.PARAMETER KillEngine
-    导出前是否杀掉引擎进程，默认开启。
+.PARAMETER KeepEngine
+    兼容旧调用。现在默认保留外部进程。
 
 .EXAMPLE
-    .\export-preview.ps1 -Pptx .\deck.pptx -Out .\preview
+    .\export-preview.ps1 -Pptx .\deck.pptx -Out .\preview -Width 1280
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Pptx,
     [Parameter(Mandatory = $true)][string]$Out,
-    [int]$Width = 1280,
+    [ValidateRange(1, 10000)][int]$Width = 1280,
     [switch]$KeepEngine
 )
 
 $ErrorActionPreference = 'Stop'
+$Pptx = (Resolve-Path -LiteralPath $Pptx).ProviderPath
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+$null = [IO.Directory]::CreateDirectory($Out)
 
-$Pptx = (Resolve-Path $Pptx).Path
-if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out -Force | Out-Null }
-$Out = (Resolve-Path $Out).Path
-
-Get-ChildItem $Out -Filter 'p*.png' -ErrorAction SilentlyContinue | Remove-Item -Force
-
-if (-not $KeepEngine) {
-    Get-Process editor_sdk -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 1200
-}
-
-Get-Process POWERPNT -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 800
-
-$height = [int]($Width * 9 / 16)
-
+$existingPowerPoint = Get-Process POWERPNT -ErrorAction SilentlyContinue
 $ppt = New-Object -ComObject PowerPoint.Application
-try { $ppt.Visible = 1 } catch { }
+$pres = $null
+try {
+    foreach ($open in $ppt.Presentations) {
+        if ($open.FullName -eq $Pptx) { throw '请先保存并关闭目标演示文稿，再导出。' }
+    }
+    $pres = $ppt.Presentations.Open($Pptx, -1, 0, 0)
+    $count = $pres.Slides.Count
+    if ($count -lt 1) { throw '演示文稿没有页面。' }
 
-# Open(路径, 只读, 无标题, 窗口)
-$pres = $ppt.Presentations.Open($Pptx, $true, $false, $false)
-$n = $pres.Slides.Count
-Write-Host "SLIDES=$n"
+    $height = [Math]::Max(1, [int]($Width * $pres.PageSetup.SlideHeight / $pres.PageSetup.SlideWidth))
+    $digits = [Math]::Max(2, $count.ToString().Length)
+    $written = @{}
+    for ($i = 1; $i -le $count; $i++) {
+        $name = 'p{0}.png' -f $i.ToString("D$digits")
+        $slide = $pres.Slides.Item($i)
+        try { $slide.Export((Join-Path $Out $name), 'PNG', $Width, $height) }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($slide) }
+        $written[$name] = $true
+    }
 
-for ($i = 1; $i -le $n; $i++) {
-    $file = Join-Path $Out ('p{0:d2}.png' -f $i)
-    $pres.Slides.Item($i).Export($file, 'PNG', $Width, $height)
+    # 仅清理此脚本命名的过期整页图。建议每个版本使用独立输出目录。
+    Get-ChildItem -LiteralPath $Out -File -Filter 'p*.png' |
+        Where-Object { $_.Name -match '^p[0-9]{2,}\.png$' -and -not $written.ContainsKey($_.Name) } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    Write-Host "SLIDES=$count OUT=$Out"
+} finally {
+    try {
+        if ($pres) {
+            try { $pres.Close() }
+            finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($pres) }
+        }
+        if (-not $existingPowerPoint -and $ppt.Presentations.Count -eq 0) { $ppt.Quit() }
+    } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) }
 }
-
-$pres.Close()
-$ppt.Quit()
-
-# 释放 COM，避免下次导出拿到僵尸实例
-[System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) | Out-Null
-[System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) | Out-Null
-[GC]::Collect()
-
-Write-Host "OUT=$Out"
-Write-Host 'DONE'

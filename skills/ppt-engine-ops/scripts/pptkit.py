@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pptkit —— 演示文稿质量工具链（单文件，零外部依赖）
+pptkit —— 演示文稿质量工具链
 
-三个子命令，分别对应交付前的三道关：
+交付与验证命令：
 
   check   源码静态检查：在渲染之前就抓住字号越界、元素出界、图表分组缺失
   audit   成品深度审计：直接读 PPTX 的 zip，检查排版溢出、字体缺失、对比度、
           媒体完整性、页码一致性——不依赖 PowerPoint，也不依赖渲染引擎
   sheet   预览拼版：把逐页 PNG 拼成带标尺的对照图，用来看跨页节奏和撞版
+  selftest 验证检查规则；完整自测需要 Pillow 和 python-pptx
 
 设计原则：
 
@@ -263,11 +264,15 @@ class Deck:
         # zip 里可能混用 / 与 \，统一成 /
         self.entries = {n.replace("\\", "/"): n for n in self.names}
 
-        self.slide_names = sorted(
-            (n for n in self.entries if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
-            key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)),
-        )
         self._rels_cache: dict[str, dict[str, str]] = {}
+        part = "ppt/presentation.xml"
+        try:
+            root = self.read_xml(part)
+            rels = self.rels_for(part)
+            self.slide_names = [rels[node.get(q("r:id"))] for node in root.iter(q("p:sldId"))]
+        except Exception:
+            self.zf.close()
+            raise
 
     def close(self) -> None:
         try:
@@ -1449,7 +1454,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         shapes = build_shapes(root)
         slide_bg = slide_background(root)
-        table_count += raw.count("<a:tbl>")
+        table_count += sum(1 for _ in root.iter(q("a:tbl")))
         cover_like = is_cover_like(shapes, canvas_w, canvas_h)
         if not cover_like:
             content_slides.append(tag)
@@ -1694,7 +1699,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if videos and not video_slides:
         report.error("E109", "全篇", f"有 {len(videos)} 个视频部件但没有任何页引用",
                      "重新嵌入到目标页")
-    if charts and args.min_charts and len(charts) < args.min_charts:
+    if args.min_charts and len(charts) < args.min_charts:
         report.warn("W204", "全篇", f"图表 {len(charts)} 张，少于建议的 {args.min_charts}",
                     "趋势 / 对比 / 占比至少覆盖两类")
     if args.min_anim and len(anim_slides) < args.min_anim:
@@ -1705,27 +1710,30 @@ def cmd_audit(args: argparse.Namespace) -> int:
     # ---- 学术风：图表/表格必须有编号图注（图下、表上），编号连续
     #      只按「一个形状的文字以 图N / 表N 开头」认定图注，
     #      正文里的「如图 3 所示」不算，避免误报。
-    if charts or table_count:
-        assets = f"{len(charts)} 张图表、{table_count} 张表格"
-        if not captions:
-            report.warn("W209", "全篇", f"{assets}，全篇没有编号图注（图 1 / 表 1）",
-                        "学术风硬要求：图下、表上标编号与数据来源；答辩会按图号提问")
-        for kind in ("图", "表"):
-            seq = [(n, tag) for k, n, tag in captions if k == kind]
-            if len(seq) < 2:
-                continue
-            nums = [n for n, _ in seq]
-            if len(set(nums)) != len(nums):
-                dup = sorted({n for n in nums if nums.count(n) > 1})
-                report.warn("W209", "全篇", f"{kind}注编号重复：{dup}",
-                            "图注编号必须唯一，否则正文引用对不上")
-            missing = [n for n in range(1, max(nums) + 1) if n not in nums]
-            if missing:
-                report.warn("W209", "全篇", f"{kind}注编号跳号：缺 {missing}",
-                            "补上缺失的图注，或全篇重编号")
-            if nums != sorted(nums):
-                report.warn("W209", "全篇", f"{kind}注编号未按页递增：{nums}",
-                            "按页序重排图注编号")
+    for kind, count in (("图", len(charts)), ("表", table_count)):
+        seq = [(n, tag) for k, n, tag in captions if k == kind]
+        if count and not seq:
+            report.warn("W209", "全篇", f"未识别到编号为「{kind} N」的题注",
+                        "在图下或表上补上题注并标明数据来源")
+        if not seq:
+            continue
+        nums = [n for n, _ in seq]
+        used = set(nums)
+        if len(used) != len(nums):
+            dup = sorted(n for n in used if nums.count(n) > 1)
+            report.warn("W209", "全篇", f"{kind}注编号重复：{dup}", "每个编号只用于一个题注")
+        missing = sorted(set(range(1, max(nums) + 1)) - used)
+        if missing or 0 in used:
+            report.warn("W209", "全篇", f"{kind}注编号未从 1 连续编号：{sorted(used)}",
+                        "补上缺失的题注，或全篇重编号")
+        # 同页形状的 XML 顺序与视觉阅读顺序可能不同。
+        by_page: dict[str, list[int]] = {}
+        for n, tag in seq:
+            by_page.setdefault(tag, []).append(n)
+        in_page_order = [n for page in by_page.values() for n in sorted(page)]
+        if in_page_order != sorted(nums):
+            report.warn("W209", "全篇", f"{kind}注编号未按页递增：{in_page_order}",
+                        "按页序重排题注编号")
 
     total = sum(len(deck.read(n)) for n in media)
     report.stats["含动画页"] = (f"{len(anim_slides)}（总点击 {clicks_total} 次，"
@@ -1767,8 +1775,11 @@ def cmd_sheet(args: argparse.Namespace) -> int:
         return 2
 
     src = Path(args.dir)
-    if not src.exists():
-        print(f"目录不存在：{src}", file=sys.stderr)
+    if not src.is_dir():
+        print(f"不是有效的图片目录：{src}", file=sys.stderr)
+        return 2
+    if args.cols < 1 or args.thumb_width < 2 or args.limit < 0:
+        print("列数与缩略图宽度必须为正，宽度至少 2px，页数上限不能为负。", file=sys.stderr)
         return 2
 
     files = sorted(p for p in src.iterdir()
@@ -1803,27 +1814,35 @@ def cmd_sheet(args: argparse.Namespace) -> int:
         x = margin + c * (tw + pad)
         y = margin + r * (th + label_h + pad)
         try:
-            im = Image.open(f).convert("RGB")
-        except Exception:
-            continue
-        im = im.resize((tw, th), Image.LANCZOS)
+            with Image.open(f) as source:
+                im = source.convert("RGB")
+        except (OSError, ValueError) as exc:
+            print(f"无法读取预览图 {f}：{exc}", file=sys.stderr)
+            return 2
+        scale = min(tw / im.width, th / im.height)
+        iw, ih = max(1, round(im.width * scale)), max(1, round(im.height * scale))
+        im = im.resize((iw, ih), Image.LANCZOS)
+        x += (tw - iw) // 2
+        y += (th - ih) // 2
         sheet.paste(im, (x, y))
-        draw.rectangle([x, y, x + tw - 1, y + th - 1], outline="#B9C0CC")
+        draw.rectangle([x, y, x + iw - 1, y + ih - 1], outline="#B9C0CC")
 
         if args.guides:
             # 60px 安全区参考线（按缩略比例换算）
-            gx = int(60 * tw / 1280)
-            gy = int(60 * th / 720)
+            gx = int(60 * iw / 1280)
+            gy = int(60 * ih / 720)
+            right, bottom = x + iw - 1 - gx, y + ih - 1 - gy
             for (x0, y0, x1, y1) in (
-                (x + gx, y + gy, x + tw - gx, y + gy),
-                (x + gx, y + th - gy, x + tw - gx, y + th - gy),
-                (x + gx, y + gy, x + gx, y + th - gy),
-                (x + tw - gx, y + gy, x + tw - gx, y + th - gy),
+                (x + gx, y + gy, right, y + gy),
+                (x + gx, bottom, right, bottom),
+                (x + gx, y + gy, x + gx, bottom),
+                (right, y + gy, right, bottom),
             ):
                 draw.line([x0, y0, x1, y1], fill="#E0605B", width=1)
 
         label = args.label_format.format(n=i + 1, name=f.stem)
-        draw.text((x + 2, y + th + 4), label, fill="#3A4354", font=font)
+        draw.text((margin + c * (tw + pad) + 2, margin + r * (th + label_h + pad) + th + 4),
+                  label, fill="#3A4354", font=font)
 
     out = Path(args.out)
     sheet.save(out)
@@ -2035,7 +2054,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         p3.save(cap_deck)
         ns3 = argparse.Namespace(
             pptx=str(cap_deck), expect_slides=None, expect_video=None, naming=None,
-            max_clicks=3, min_anim=0, min_charts=0, overflow_tolerance=12,
+            max_clicks=3, min_anim=0, min_charts=1, overflow_tolerance=12,
             max_overflow_report=10, check_fonts=False, check_contrast=False,
             palette=None, json=True, verbose=True,
         )
@@ -2045,6 +2064,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         d3 = json.loads(buf.getvalue())
         expect("抓到缺编号图注", any(i["rule"] == "W209" for i in d3["issues"]),
                f"rules={sorted({i['rule'] for i in d3['issues']})}")
+        expect("零图表仍检查最低图表数", any(i["rule"] == "W204" for i in d3["issues"]))
 
         ok_deck = tmpd / "withcap.pptx"
         p4 = Presentation()
@@ -2053,7 +2073,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         s4 = p4.slides.add_slide(p4.slide_layouts[6])
         s4.shapes.add_table(3, 3, Emu(9525 * 100), Emu(9525 * 200),
                             Emu(9525 * 500), Emu(9525 * 150))
-        for i, cap in enumerate(("图 1 路径长度收敛曲线", "图 2 参数敏感性"), start=1):
+        for i, cap in enumerate(("图 1 路径长度收敛曲线", "表 1 参数设置"), start=1):
             tb = s4.shapes.add_textbox(Emu(9525 * 100), Emu(9525 * (60 * i)),
                                        Emu(9525 * 400), Emu(9525 * 24))
             tb.text_frame.text = cap
@@ -2083,7 +2103,8 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 
     print("度量与估算")
     m = get_metrics()
-    expect("能读到本机字体文件", m.exact)
+    if not m.exact:
+        print("  skip 实测字体宽度（缺少 Pillow 或可识别的字体文件）")
     if m.exact:
         w_cjk = m.width("原理简析", 20, "Noto Sans SC")
         expect("CJK 20px 四字宽约 80px", 70 <= w_cjk <= 92, f"got={w_cjk:.1f}")
